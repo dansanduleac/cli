@@ -1,14 +1,20 @@
-// Package keyring is a simple wrapper that adds timeouts to the zalando/go-keyring package.
+// Package keyring is a simple wrapper that adds timeouts to platform keyring backends.
 package keyring
 
 import (
 	"errors"
+	"sync"
 	"time"
-
-	"github.com/zalando/go-keyring"
 )
 
 var ErrNotFound = errors.New("secret not found in keyring")
+
+var mockState = struct {
+	sync.Mutex
+	enabled bool
+	err     error
+	values  map[string]map[string]string
+}{}
 
 type TimeoutError struct {
 	message string
@@ -23,7 +29,7 @@ func Set(service, user, secret string) error {
 	ch := make(chan error, 1)
 	go func() {
 		defer close(ch)
-		ch <- keyring.Set(service, user, secret)
+		ch <- set(service, user, secret)
 	}()
 	select {
 	case err := <-ch:
@@ -41,7 +47,7 @@ func Get(service, user string) (string, error) {
 	}, 1)
 	go func() {
 		defer close(ch)
-		val, err := keyring.Get(service, user)
+		val, err := get(service, user)
 		ch <- struct {
 			val string
 			err error
@@ -49,9 +55,6 @@ func Get(service, user string) (string, error) {
 	}()
 	select {
 	case res := <-ch:
-		if errors.Is(res.err, keyring.ErrNotFound) {
-			return "", ErrNotFound
-		}
 		return res.val, res.err
 	case <-time.After(3 * time.Second):
 		return "", &TimeoutError{"timeout while trying to get secret from keyring"}
@@ -63,7 +66,7 @@ func Delete(service, user string) error {
 	ch := make(chan error, 1)
 	go func() {
 		defer close(ch)
-		ch <- keyring.Delete(service, user)
+		ch <- deleteSecret(service, user)
 	}()
 	select {
 	case err := <-ch:
@@ -74,9 +77,89 @@ func Delete(service, user string) error {
 }
 
 func MockInit() {
-	keyring.MockInit()
+	mockState.Lock()
+	defer mockState.Unlock()
+	mockState.enabled = true
+	mockState.err = nil
+	mockState.values = map[string]map[string]string{}
 }
 
 func MockInitWithError(err error) {
-	keyring.MockInitWithError(err)
+	mockState.Lock()
+	defer mockState.Unlock()
+	mockState.enabled = true
+	mockState.err = err
+	mockState.values = map[string]map[string]string{}
+}
+
+func set(service, user, secret string) error {
+	if ok, err := mockSet(service, user, secret); ok {
+		return err
+	}
+	return backendSet(service, user, secret)
+}
+
+func get(service, user string) (string, error) {
+	if ok, val, err := mockGet(service, user); ok {
+		return val, err
+	}
+	return backendGet(service, user)
+}
+
+func deleteSecret(service, user string) error {
+	if ok, err := mockDelete(service, user); ok {
+		return err
+	}
+	return backendDelete(service, user)
+}
+
+func mockSet(service, user, secret string) (bool, error) {
+	mockState.Lock()
+	defer mockState.Unlock()
+	if !mockState.enabled {
+		return false, nil
+	}
+	if mockState.err != nil {
+		return true, mockState.err
+	}
+	if mockState.values[service] == nil {
+		mockState.values[service] = map[string]string{}
+	}
+	mockState.values[service][user] = secret
+	return true, nil
+}
+
+func mockGet(service, user string) (bool, string, error) {
+	mockState.Lock()
+	defer mockState.Unlock()
+	if !mockState.enabled {
+		return false, "", nil
+	}
+	if mockState.err != nil {
+		return true, "", mockState.err
+	}
+	users := mockState.values[service]
+	if users == nil {
+		return true, "", ErrNotFound
+	}
+	secret, ok := users[user]
+	if !ok {
+		return true, "", ErrNotFound
+	}
+	return true, secret, nil
+}
+
+func mockDelete(service, user string) (bool, error) {
+	mockState.Lock()
+	defer mockState.Unlock()
+	if !mockState.enabled {
+		return false, nil
+	}
+	if mockState.err != nil {
+		return true, mockState.err
+	}
+	if users := mockState.values[service]; users != nil {
+		delete(users, user)
+	}
+	return true, nil
 }
